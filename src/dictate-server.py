@@ -504,9 +504,20 @@ class GpuWorker:
 
     def kill(self):
         # SIGKILL, not SIGTERM: nothing in the worker may get to run cleanup.
-        self.proc.kill()
+        # Safe to call twice from two threads at once: recycle_gpu kills a
+        # wedged worker while the blocked transcribe() is still unwinding to
+        # kill it too. os.kill on a reaped pid and a double close both raise, so
+        # both are swallowed; killing the process first EOFs the pipe, which is
+        # what wakes the transcribe() thread stuck in _reply's poll().
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
         self.proc.join(timeout=5)
-        self.conn.close()
+        try:
+            self.conn.close()
+        except Exception:
+            pass
 
 
 class Transcriber:
@@ -534,6 +545,7 @@ class Transcriber:
         self.cpu_load = threading.Lock()
         self.gpu = None
         self.cpu = None
+        self.inflight = None  # the GpuWorker with a request running, for recycle
         self.failures = 0  # consecutive, drives the backoff
         self.retry_at = 0.0
         self.gpu_since = 0.0
@@ -561,12 +573,41 @@ class Transcriber:
         if gpu is not None:
             try:
                 with self.gpu_io:
-                    return gpu.transcribe(audio)
+                    # Publish the running worker so recycle_gpu can kill this
+                    # exact one on a wedge, never a healthy replacement. Single
+                    # reference assignment, atomic under the GIL, so no lock.
+                    self.inflight = gpu
+                    try:
+                        return gpu.transcribe(audio)
+                    finally:
+                        self.inflight = None
             except Exception as exc:
                 self._gpu_failed(gpu, exc)
         # Re-run on CPU rather than drop it: the phrase that killed the GPU
         # still gets typed.
         return self._cpu().transcribe(audio)
+
+    def recycle_gpu(self, reason):
+        """Kill a wedged in-flight GPU worker so it can't stall later phrases.
+
+        GpuWorker.transcribe already times out a worker that stops replying, but
+        that window is a generous 2x realtime plus 10s, and a phrase can sit the
+        whole time blocked in OpenVINO's clFinish on a banned VM -- a true hang,
+        worker at 0% CPU, not a slow transcribe. One worker serves every session
+        (gpu_io is shared), so until that timeout fires the wedge also stalls the
+        *next* dictation. Killing the process now EOFs its pipe, which unblocks
+        the stuck transcribe(): it fails the phrase over to CPU (so it still gets
+        typed) and its except path runs _gpu_failed, handing recovery to the
+        supervisor for a fresh worker. No-op if nothing is running on the GPU --
+        a typist merely slow on the CPU fallback has no worker to recycle.
+        """
+        gpu = self.inflight  # atomic read; the specific wedged worker, if any
+        if gpu is None:
+            print(f"{reason} (no GPU request in flight)", file=sys.stderr,
+                  flush=True)
+            return
+        print(f"{reason}; killing wedged GPU worker", file=sys.stderr, flush=True)
+        gpu.kill()
 
     def _cpu(self):
         with self.cpu_load:
@@ -778,10 +819,13 @@ class Session:
         # daemon thread and keeps draining if we give up early.
         self.typist.join(timeout=backlog + 30)
         if self.typist.is_alive():
-            print(
-                f"still transcribing {self._pending():.1f}s after stop",
-                file=sys.stderr,
-                flush=True,
+            # Wedged in a backend call, not merely slow: the join already gave
+            # the backlog its full realtime budget plus 30s. Kill the in-flight
+            # GPU worker so the stuck phrase fails over to CPU and finishes, and
+            # so the next session doesn't inherit the wedge. The typist is a
+            # daemon thread and keeps draining after we return.
+            self.backend.recycle_gpu(
+                f"still transcribing {self._pending():.1f}s after stop"
             )
         return self.spoke
 
