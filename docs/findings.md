@@ -602,3 +602,26 @@ failure, a plausible wrong name, is the kind that reads past unnoticed (the
 `base.en` lesson above). Worth a real-voice trial: it should help most where
 early mentions of a name or term come out right.
 
+### Mending phrase seams (2026-11-29)
+
+Each phrase is decoded as a whole utterance, so a pause mid-sentence shows up
+at the seam. Over the replayed phrase sequences above (context off, both
+backends), the seam errors were:
+
+- **Lower-case start after a real full stop**, e.g. "…stays near zero." then
+  "because the GPU…" (CPU), and "…same back." then "noise speaking…" (GPU).
+  The commonest kind by far; `join_phrase` capitalises it.
+- **A full stop where there was no sentence end.** None after a word no
+  sentence ends on in this sample, but the shape is the classic one ("…to
+  the." + "Store later."). `join_phrase` withholds a full stop after
+  `NO_END_WORDS` and drops it if another phrase follows, lower-casing that
+  phrase's opening capital only if the dictionary knows the word in lower case,
+  so names keep theirs. A stop after any other word ("…is in bounded." + "Is
+  that…") can't be told from a real one and is left alone.
+- **A missing full stop before a real sentence start**, e.g. "…has focus" +
+  "If in a tool…". Left alone: adding one would misfire on "…I met with" +
+  "Rajesh…", and a wrong full stop is worse than a missing one.
+
+Every change the mend made to the replays was a capital after a real full stop
+(5 sessions); it changed no words. Mending only goes forward: text already
+typed is never backspaced over (see the README).

@@ -26,7 +26,7 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------- packages
 say "Checking dependencies"
 missing=()
-for pkg in ydotool pipewire-utils libnotify libcanberra-gtk3 wl-clipboard glib2 python3; do
+for pkg in ydotool pipewire-utils libnotify libcanberra-gtk3 wl-clipboard glib2 python3 words; do
   rpm -q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
 done
 if ((${#missing[@]})); then

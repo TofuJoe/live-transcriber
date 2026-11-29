@@ -96,6 +96,30 @@ CONTEXT_CHARS = 200
 # taken to be echoing it rather than transcribing. Dictation rarely repeats a
 # 5-word run verbatim, and a false alarm only costs one unprompted re-decode.
 ECHO_WORDS = 5
+# Join fixes. Whisper decodes each phrase as if it were a whole utterance, so
+# where a pause cut a sentence the seams show: "...stays near zero." followed
+# by "because the GPU..." (replayed, CPU backend), or a full stop after "the".
+# Text already typed is never revised, so a seam is mended going forward: the
+# next phrase is recapitalised, and a full stop that can't end a sentence is
+# withheld until we know what follows it. See join_phrase.
+#
+# Words no sentence ends on. Kept short on purpose: "to", "of", "with" and
+# "in" do end spoken sentences ("I'd love to."), and a wrongly withheld stop
+# costs a missing full stop -- worse than the seam it was meant to fix.
+NO_END_WORDS = frozenset(
+    "a an the my your our their and but or nor because if than into onto very"
+    .split()
+)
+# Function words that, repeated across a seam ("...to the" + "the store"), are
+# the decoder hearing the cut word twice. Not "that" or "had" -- "had had" and
+# "that that" are real English -- nor "is" ("what it is is").
+STUTTER_WORDS = frozenset("a an the and i to of in on for with my".split())
+# A full stop that ends one of these is not the end of a sentence.
+ABBREVIATIONS = frozenset("mr. mrs. ms. dr. st. vs. etc. e.g. i.e.".split())
+# Tells a common word ("Store" -> "store") from a name ("Rajesh" stays) when a
+# withheld full stop is dropped. From the `words` package; grep'd per lookup
+# (~5ms, and only at a mended seam) instead of held as a ~40MB set in RAM.
+WORDS_FILE = "/usr/share/dict/words"
 SILENCE_MS = 500  # pause that ends a phrase
 TAIL_MS = SILENCE_MS + 300  # window scanned to detect end-of-phrase
 MAX_SEG_S = 25  # force a cut before Whisper's 30s window
@@ -205,8 +229,9 @@ def hotkey_label():
     return "+".join(parts + [key.upper()]) if key else "+".join(parts)
 
 
-def type_text(text):
-    """Inject text into whatever window has focus, and mirror to clipboard."""
+def type_text(text, clip=None):
+    """Inject text into whatever window has focus, and mirror to clipboard:
+    `text` itself, or `clip` when the clipboard should hold something else."""
     env = dict(os.environ, YDOTOOL_SOCKET=YDOTOOL_SOCKET)
     # Feed via stdin rather than argv: escaping is off for stdin, so apostrophes
     # and quotes in transcribed text are typed literally instead of interpreted.
@@ -218,7 +243,8 @@ def type_text(text):
         env=env,
         check=False,
     )
-    subprocess.run(["wl-copy", "--", text], check=False)
+    subprocess.run(["wl-copy", "--", text if clip is None else clip],
+                   check=False)
 
 
 def speech_timestamps(audio, min_silence_ms=0):
@@ -305,6 +331,63 @@ def repeats_clause(text):
             if w[i:i + n] == w[i + n:i + 2 * n]:
                 return True
     return False
+
+
+def is_common_word(word):
+    """Is `word` in the system dictionary in lower case? A missing dictionary
+    answers no, which leaves the word's capital alone: the safe side."""
+    try:
+        return subprocess.run(
+            ["grep", "-qxF", "--", word, WORDS_FILE], timeout=2
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+_FIRST_WORD = re.compile(r"(\W*)([A-Za-z][A-Za-z']*)(.*)", re.S)
+
+
+def join_phrase(prev, held, text):
+    """Fit a newly transcribed phrase onto the text already typed.
+
+    `prev` is everything typed this session, `held` the trailing full stop
+    withheld from it (or ""). Returns the phrase to type and the full stop to
+    withhold from *it*. Three mends, all forward-only:
+      - a repeated function word across the seam is dropped ("the" + "the");
+      - after a withheld stop the phrase is mid-sentence, so the stop is
+        discarded and a capital that is only Whisper's sentence-start guess
+        goes ("the" + "Store later." -> "the store later.");
+      - after a real .?! a lower-case start is capitalised.
+    """
+    prev_words = _words(prev)
+    m = _FIRST_WORD.match(text)
+    if m and prev_words:
+        lead, first, rest = m.groups()
+        tail = rest.lstrip(" ,")
+        if (first.lower() == prev_words[-1] and first.lower() in STUTTER_WORDS
+                and re.search(r"[A-Za-z0-9]", tail)):
+            text = lead + tail
+            m = _FIRST_WORD.match(text)
+    if m and prev_words:
+        lead, first, rest = m.groups()
+        last = prev.split()[-1].lower()
+        if held:
+            # "I", "I'm", "I'll" keep their capital; so do names, acronyms and
+            # anything the dictionary only knows capitalised.
+            if (first[0].isupper() and first[1:] == first[1:].lower()
+                    and first.split("'")[0] != "I"
+                    and is_common_word(first.lower())):
+                text = lead + first.lower() + rest
+        elif (re.search(r"[.?!]$", prev.rstrip())
+              and not prev.rstrip().endswith("..")
+              and last not in ABBREVIATIONS and first[0].islower()):
+            text = lead + first[0].upper() + first[1:] + rest
+    held = ""
+    stop = re.search(r"\.+$", text)
+    words = _words(text)
+    if stop and words and words[-1] in NO_END_WORDS:
+        held, text = stop.group(), text[:stop.start()]
+    return text, held
 
 
 def source_volume():
@@ -824,6 +907,8 @@ class Session:
         self.stopping = threading.Event()
         self.spoke = False  # emitted anything yet? controls leading space
         self.typed = ""  # everything typed this session: the decoder's context
+        self.held = ""  # full stop withheld from the last phrase, see join_phrase
+        self.last_out = ""  # last phrase typed, for the clipboard
         self.carry = None  # tail of the last "silent" chunk, see _commit
         self.raw = bytearray() if DEBUG_DIR else None  # whole session, debug
         self.events = []  # debug log lines
@@ -953,7 +1038,7 @@ class Session:
         decode on the rare bad phrase, and leaves it no worse than with
         DICTATE_CONTEXT=0.
         """
-        prompt = prompt_tail(self.typed) if CONTEXT else None
+        prompt = prompt_tail(self.typed + self.held) if CONTEXT else None
         text = self.backend.transcribe(audio, prompt)
         if prompt and text and (echoes_prompt(text, prompt)
                                 or repeats_clause(text)):
@@ -967,14 +1052,32 @@ class Session:
         self._debug(f"typed {audio.size / SR:.2f}s -> {text!r}")
         if not text:
             return
-        text = (" " if self.spoke else "") + text
+        joined, self.held = join_phrase(self.typed, self.held, text)
+        if joined != text or self.held:
+            self._debug(f"join {text!r} -> {joined!r} held {self.held!r}")
+        text = (" " if self.spoke else "") + joined
         type_text(text)
         self.typed += text
+        self.last_out = text
         self.spoke = True
         # After typing: diagnostics must not sit between speech and keystrokes.
         threading.Thread(
             target=log_pause_gaps, args=(audio,), daemon=True
         ).start()
+
+    def _release_held(self):
+        """Type the full stop withheld from the session's last phrase: nothing
+        follows it now, so it was the end after all. The clipboard keeps the
+        whole last phrase rather than a lone "."."""
+        if not self.held:
+            return
+        held, self.held = self.held, ""
+        try:
+            type_text(held, clip=self.last_out + held)
+            self.typed += held
+        except Exception as exc:
+            print(f"typing held {held!r} failed: {exc}", file=sys.stderr,
+                  flush=True)
 
     def _transcribe_loop(self):
         """Drain the phrase queue, one at a time. Single consumer, so phrases
@@ -983,6 +1086,7 @@ class Session:
             audio = self.queue.get()
             try:
                 if audio is None:  # stop() has flushed everything
+                    self._release_held()
                     return
                 self._emit(audio)
             except Exception as exc:

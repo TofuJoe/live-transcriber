@@ -34,6 +34,13 @@ text we can't see. If the cursor moved, that destroys the wrong content. A
 phrase bounded by silence on both sides is stable, so emitted text is never
 revised.
 
+Each phrase is decoded on its own, so where a pause falls mid-sentence Whisper
+treats the seam as a sentence boundary. Seams are mended going forward only: a
+phrase after a real `.?!` gets its capital, a word repeated across the seam
+("the" + "the") is dropped, and a full stop after a word no sentence ends on
+("…to the.") is held back until the next phrase shows whether it belongs.
+It is typed when you stop if nothing follows.
+
 ## Install
 
 ```sh
