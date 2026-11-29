@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 
 import numpy as np
 from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -45,10 +46,34 @@ OV_MODEL_DIR = os.environ.get(
     os.path.expanduser("~/.local/share/voice-dictation/ov-model"),
 )
 OV_DEVICE = os.environ.get("DICTATE_OV_DEVICE", "GPU")
+# Opt-in: save each session's raw audio and a log of every cut, drop and typed
+# phrase here, so a misheard dictation can be replayed offline.
+DEBUG_DIR = os.environ.get("DICTATE_DEBUG_DIR")
 SOCKET_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "dictate.sock")
 YDOTOOL_SOCKET = "/run/ydotoold/socket"
 
 SR = 16000
+# Silero is level-sensitive, and on a quiet laptop mic (dictation-sample.wav
+# peaks around -43 dBFS RMS even at 400% source volume) a 0.5 threshold calls
+# soft words silence: phrases ended mid-word and the "silent" remainder was
+# discarded, so whole clauses went missing. Boosting what the VAD sees (never
+# what Whisper sees) and easing the threshold cut the audio lost on that sample
+# from 7.3s to 0.7s. Both are per-mic; override if a loud mic never ends phrases.
+VAD_GAIN = float(os.environ.get("DICTATE_VAD_GAIN", "8"))
+VAD_THRESHOLD = float(os.environ.get("DICTATE_VAD_THRESHOLD", "0.35"))
+# A chunk the VAD calls silent may still hold a soft word, so rather than drop
+# it outright, its last CARRY_S rides along at the front of the next phrase.
+CARRY_S = 1.5
+# Least total speech a chunk needs to be transcribed. The VAD reports 30ms
+# slivers at the edge of a carried-over word; Whisper turns those into a
+# phantom "you". Real words, even "yes", run well past 100ms.
+MIN_SPEECH_MS = 100
+# Clipping watch. Another app (Zoom, Teams) can crank the mic gain, and an
+# overdriven mic doesn't fail loudly -- the VAD hears clipped speech as noise,
+# phrases split mid-sentence and words go missing. So warn instead: if more
+# than CLIP_WARN_FRACTION of the samples in any one second sit at full scale.
+CLIP_LEVEL = 32000  # of 32767
+CLIP_WARN_FRACTION = 0.01
 SILENCE_MS = 500  # pause that ends a phrase
 TAIL_MS = SILENCE_MS + 300  # window scanned to detect end-of-phrase
 MAX_SEG_S = 25  # force a cut before Whisper's 30s window
@@ -174,18 +199,66 @@ def type_text(text):
     subprocess.run(["wl-copy", "--", text], check=False)
 
 
+def speech_timestamps(audio, min_silence_ms=0):
+    """Silero speech spans, on gain-boosted audio. See VAD_GAIN.
+
+    The boost is capped so the window's peak never clips: a fixed 8x drove an
+    already-hot mic (+20dB dmic, 400% source) into the rails, where hiss and
+    speech look alike and no pause is ever found. Quiet windows still get the
+    full VAD_GAIN; loud ones get ~1x.
+    """
+    peak = float(np.abs(audio).max()) if audio.size else 0.0
+    gain = min(VAD_GAIN, max(1.0, 0.9 / peak)) if peak > 0 else 1.0
+    return get_speech_timestamps(
+        audio * gain,
+        VadOptions(
+            threshold=VAD_THRESHOLD,
+            min_speech_duration_ms=0,
+            min_silence_duration_ms=min_silence_ms,
+            speech_pad_ms=0,
+        ),
+    )
+
+
 def has_speech(audio, min_silence_ms=0):
     """Does this audio contain any speech at all?"""
-    return bool(
-        get_speech_timestamps(
-            audio,
-            VadOptions(
-                threshold=0.5,
-                min_speech_duration_ms=0,
-                min_silence_duration_ms=min_silence_ms,
-                speech_pad_ms=0,
-            ),
-        )
+    return bool(speech_timestamps(audio, min_silence_ms))
+
+
+def speech_ms(audio):
+    """Total milliseconds of speech the VAD finds in this audio."""
+    return sum(t["end"] - t["start"] for t in speech_timestamps(audio)) / SR * 1000
+
+
+def source_volume():
+    """The default mic's volume as pactl reports it, e.g. '400%', or None."""
+    try:
+        out = subprocess.run(
+            ["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout
+    except Exception:
+        return None
+    m = re.search(r"(\d+)%", out)
+    return m.group(0) if m else None
+
+
+def warn_clipping(fraction):
+    """Tell the user the mic is overdriven. Runs on its own thread.
+
+    Warn only; never fix it ourselves. The source volume is shared, so
+    lowering it would also change it under any call (Zoom, Teams) using the
+    mic right now. The user decides when to change it.
+    """
+    vol = source_volume()
+    print(f"mic clipping: {fraction:.1%} of samples at full scale"
+          f" (source volume {vol or 'unknown'})", file=sys.stderr, flush=True)
+    notify(
+        "🎙️ Microphone is clipping",
+        f"Input volume{' ' + vol if vol else ''} is too high, so dictation "
+        "will mishear and drop words. Lower it in Settings › Sound, or run: "
+        "pactl set-source-volume @DEFAULT_SOURCE@ 100%",
+        urgency="normal",
     )
 
 
@@ -202,15 +275,7 @@ def log_pause_gaps(audio):
     it exists to reduce.
     """
     try:
-        ts = get_speech_timestamps(
-            audio,
-            VadOptions(
-                threshold=0.5,
-                min_speech_duration_ms=0,
-                min_silence_duration_ms=0,
-                speech_pad_ms=0,
-            ),
-        )
+        ts = speech_timestamps(audio)
         if len(ts) < 2:
             return
         gaps = [
@@ -228,15 +293,7 @@ def quietest_cut(window, search_s=5):
     """Index of the middle of the widest silence in the last `search_s` of
     `window`, or None if it is wall-to-wall speech."""
     start = max(0, window.size - int(search_s * SR))
-    ts = get_speech_timestamps(
-        window[start:],
-        VadOptions(
-            threshold=0.5,
-            min_speech_duration_ms=0,
-            min_silence_duration_ms=0,
-            speech_pad_ms=0,
-        ),
-    )
+    ts = speech_timestamps(window[start:])
     if len(ts) < 2:
         return None
     a, b = max(zip(ts, ts[1:]), key=lambda p: p[1]["start"] - p[0]["end"])
@@ -265,15 +322,7 @@ def opportunistic_cut(audio):
     start = int(SOFT_SEG_S * SR)
     if audio.size <= start:
         return None
-    ts = get_speech_timestamps(
-        audio[start:],
-        VadOptions(
-            threshold=0.5,
-            min_speech_duration_ms=0,
-            min_silence_duration_ms=0,
-            speech_pad_ms=0,
-        ),
-    )
+    ts = speech_timestamps(audio[start:])
     min_gap = int(OPPORTUNISTIC_GAP_MS / 1000 * SR)
     for a, b in zip(ts, ts[1:]):
         gap = b["start"] - a["end"]
@@ -690,6 +739,11 @@ class Session:
         self.buf_lock = threading.Lock()
         self.stopping = threading.Event()
         self.spoke = False  # emitted anything yet? controls leading space
+        self.carry = None  # tail of the last "silent" chunk, see _commit
+        self.raw = bytearray() if DEBUG_DIR else None  # whole session, debug
+        self.events = []  # debug log lines
+        self.clip_window = [0, 0]  # clipped, total samples in the current second
+        self.clip_warned = False  # one warning per session is enough
         # Committed phrases waiting to be transcribed. Unbounded on purpose:
         # dropping queued audio is exactly the data loss this exists to prevent.
         # Depth stays near zero in practice -- the iGPU runs ~19x realtime and
@@ -705,12 +759,39 @@ class Session:
         self.typist.start()
 
     def _read_loop(self):
-        while not self.stopping.is_set():
+        # Read to EOF, not until stopping: stop() terminates parecord, which
+        # closes the pipe, and whatever was still in it is the last syllable
+        # spoken before the hotkey. Quitting on the flag discarded it.
+        while True:
             chunk = self.proc.stdout.read(READ_BYTES)
             if not chunk:
                 break
             with self.buf_lock:
                 self.buf.extend(chunk)
+                if self.raw is not None:
+                    self.raw.extend(chunk)
+            self._watch_clipping(chunk)
+
+    def _watch_clipping(self, chunk):
+        """Count full-scale samples per second and warn once if too many.
+        ~3us per 100ms chunk, so it can live on the reader thread."""
+        if self.clip_warned:
+            return
+        x = np.frombuffer(chunk[: len(chunk) // 2 * 2], dtype=np.int16)
+        w = self.clip_window
+        w[0] += int(np.count_nonzero(np.abs(x.astype(np.int32)) >= CLIP_LEVEL))
+        w[1] += x.size
+        if w[1] < SR:
+            return
+        fraction = w[0] / w[1]
+        w[0] = w[1] = 0
+        if fraction > CLIP_WARN_FRACTION:
+            self.clip_warned = True
+            self._debug(f"clipping {fraction:.1%}")
+            # notify-send and pactl are subprocesses; never stall capture.
+            threading.Thread(
+                target=warn_clipping, args=(fraction,), daemon=True
+            ).start()
 
     def _take(self, n_samples=None):
         """Pull audio out of the buffer as float32, removing what we took."""
@@ -731,20 +812,57 @@ class Session:
         """Hand a finished phrase to the transcriber. Must stay cheap: this runs
         on the detector thread, and anything slow here delays the *next* phrase
         boundary rather than the current phrase's text."""
+        # Prepend the carry first, so the speech check below judges exactly
+        # what Whisper would get. Checking the bare chunk let a borderline 0.6s
+        # stop-flush pass, then the joined 1.6s -- 0ms of speech by the VAD --
+        # was transcribed as a phantom "you".
+        if self.carry is not None:
+            audio = np.concatenate((self.carry, audio))
+            self.carry = None
         if audio.size < 0.3 * SR:  # too short to be speech
             return
         # One VAD pass per commit (not per poll) to avoid queueing ~1.5s of
         # transcription on a chunk that turns out to be pure silence.
-        if not has_speech(audio):
+        if speech_ms(audio) < MIN_SPEECH_MS:
+            # Not worth transcribing alone -- Whisper invents "Thanks." or
+            # "you" on near-silence -- but it may end in a word too soft for
+            # the VAD. Keep its tail to lead into the next phrase, which is
+            # contiguous with it, so that word is heard rather than lost.
+            self.carry = audio[-int(CARRY_S * SR):]
+            self._debug(f"drop {audio.size / SR:.2f}s (no speech), carry kept")
             return
+        self._debug(f"commit {audio.size / SR:.2f}s")
         self.queue.put(audio)
 
     def _pending(self):
         """Seconds of audio queued but not yet transcribed."""
         return sum(a.size for a in tuple(self.queue.queue) if a is not None) / SR
 
+    def _debug(self, msg):
+        if self.raw is not None:
+            # Position in the session audio, i.e. how much had been captured.
+            self.events.append(f"{len(self.raw) / 2 / SR:7.2f}s {msg}")
+
+    def _save_debug(self):
+        """Write the session's audio and event log to DEBUG_DIR."""
+        if self.raw is None:
+            return
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            base = os.path.join(DEBUG_DIR, time.strftime("%Y%m%d-%H%M%S"))
+            with wave.open(base + ".wav", "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(SR)
+                w.writeframes(bytes(self.raw))
+            with open(base + ".log", "w") as f:
+                f.write("\n".join(self.events) + "\n")
+        except Exception as exc:  # diagnostics must never break dictation
+            print(f"debug save failed: {exc}", file=sys.stderr, flush=True)
+
     def _emit(self, audio):
         text = self.backend.transcribe(audio)
+        self._debug(f"typed {audio.size / SR:.2f}s -> {text!r}")
         if not text:
             return
         type_text((" " if self.spoke else "") + text)
@@ -827,6 +945,7 @@ class Session:
             self.backend.recycle_gpu(
                 f"still transcribing {self._pending():.1f}s after stop"
             )
+        self._save_debug()
         return self.spoke
 
 
