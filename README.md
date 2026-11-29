@@ -78,6 +78,11 @@ systemctl --user restart dictation
 | `DICTATE_OV_DEVICE` | `GPU` | `CPU` or `HETERO:GPU,CPU` also work |
 | `DICTATE_MODEL` | `small.en` | `base.en` is ~2.6x faster, less accurate |
 | `DICTATE_MODE` | `phrase` | `single` types everything at once on stop |
+| `DICTATE_VAD_GAIN` | `8` | Most the pause detector boosts a quiet mic; capped so it never clips |
+| `DICTATE_VAD_THRESHOLD` | `0.35` | Raise it if phrases never end; lower it if soft words go missing |
+| `DICTATE_DEBUG_DIR` | unset | Saves each session's audio and a cut/drop/typed log here, for replaying a misheard dictation |
+
+If the microphone clips, which another app such as Zoom or Teams can cause by raising the input volume, the daemon posts a warning once per session. It never changes the volume itself.
 
 ### Choosing a backend
 
