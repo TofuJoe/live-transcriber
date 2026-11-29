@@ -74,6 +74,28 @@ MIN_SPEECH_MS = 100
 # than CLIP_WARN_FRACTION of the samples in any one second sit at full scale.
 CLIP_LEVEL = 32000  # of 32767
 CLIP_WARN_FRACTION = 0.01
+# Decoder context. Every phrase is cut at a pause and decoded alone, so without
+# help Whisper has never seen the sentence it is finishing, nor the names and
+# jargon already spelled out earlier. Handing it the text typed so far this
+# session, as Whisper's prompt ("previous transcript"), restores both. It is
+# decoder input only: what audio is cut, carried or dropped is unchanged.
+#
+# Off by default. Replayed through both backends (1 real recording, 9 TTS),
+# it fixed casing at phrase joins and kept a spelling consistent once learned,
+# for +110-170ms a phrase on CPU and no measurable cost on the iGPU. But word
+# errors were a wash (CPU 45 -> 46, GPU 40 -> 43 of 179), and the new errors
+# are the fluent kind: a name misheard early was written over a correctly
+# heard one later ("Rajesh" -> "Rana Shihaya"). See docs/findings.md.
+CONTEXT = os.environ.get("DICTATE_CONTEXT", "0") == "1"
+# Prompt tail. Whisper caps the prompt at 223 tokens; English runs ~4-5 chars
+# a token, so 200 chars (~45 tokens) is far inside it and still a sentence or
+# two -- enough for spellings and flow, short enough that a longer prompt can't
+# start steering content.
+CONTEXT_CHARS = 200
+# A prompted decode that shares this many consecutive words with its prompt is
+# taken to be echoing it rather than transcribing. Dictation rarely repeats a
+# 5-word run verbatim, and a false alarm only costs one unprompted re-decode.
+ECHO_WORDS = 5
 SILENCE_MS = 500  # pause that ends a phrase
 TAIL_MS = SILENCE_MS + 300  # window scanned to detect end-of-phrase
 MAX_SEG_S = 25  # force a cut before Whisper's 30s window
@@ -228,6 +250,61 @@ def has_speech(audio, min_silence_ms=0):
 def speech_ms(audio):
     """Total milliseconds of speech the VAD finds in this audio."""
     return sum(t["end"] - t["start"] for t in speech_timestamps(audio)) / SR * 1000
+
+
+def prompt_tail(text):
+    """The last ~CONTEXT_CHARS of `text`, starting on a word boundary, or None.
+
+    A prompt that opens mid-word hands Whisper a token fragment it never saw
+    in training, so drop the partial word rather than keep it.
+    """
+    text = text.strip()
+    if len(text) > CONTEXT_CHARS:
+        tail = text[-CONTEXT_CHARS:]
+        space = tail.find(" ")
+        text = tail[space + 1:] if space >= 0 else tail
+    return text or None
+
+
+def _words(text):
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def echoes_prompt(text, prompt):
+    """Does `text` reproduce a run of ECHO_WORDS consecutive prompt words?
+
+    The prompt's known failure mode: on short or unclear audio the decoder
+    continues the "previous transcript" instead of listening, retyping text
+    that is already on screen.
+
+    Also caught: a phrase that opens by re-hearing the prompt's last words,
+    the final one allowed as a prefix. A word split by the cut leaves its tail
+    at the head of the next phrase, and with the prompt in view the decoder
+    rebuilds the whole word there -- on dictation-sample.wav "...Same back."
+    was followed by "Same background noise.", typing "same back" twice.
+    """
+    p, t = _words(prompt), _words(text)
+    for k in (3, 2):
+        if (len(p) >= k and len(t) >= k and t[:k - 1] == p[-k:-1]
+                and t[k - 1].startswith(p[-1])):
+            return True
+    n = ECHO_WORDS
+    seen = {tuple(p[i:i + n]) for i in range(len(p) - n + 1)}
+    return any(tuple(t[i:i + n]) in seen for i in range(len(t) - n + 1))
+
+
+def repeats_clause(text):
+    """Is some run of 3+ words immediately repeated -- a repetition loop?
+
+    Three words because legitimate doubling ("very very", "no, no") is one or
+    two; a loop repeats whole clauses.
+    """
+    w = _words(text)
+    for n in range(3, len(w) // 2 + 1):
+        for i in range(len(w) - 2 * n + 1):
+            if w[i:i + n] == w[i + n:i + 2 * n]:
+                return True
+    return False
 
 
 def source_volume():
@@ -417,15 +494,19 @@ class FasterWhisperBackend:
             model_name, device="cpu", compute_type="int8", cpu_threads=8
         )
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, prompt=None):
         # condition_on_previous_text=False + repetition_penalty guard against
         # Whisper's repetition-loop failure mode on unclear or repetitive audio.
+        # initial_prompt is a different thing: our own already-typed text, fed
+        # once per phrase, so a loop inside Whisper's windows still can't
+        # propagate. Session._decode guards against the prompt being echoed.
         segments, _ = self.model.transcribe(
             audio,
             beam_size=5,
             vad_filter=True,
             condition_on_previous_text=False,
             repetition_penalty=1.1,
+            initial_prompt=prompt,
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -451,8 +532,11 @@ class OpenVinoBackend:
             )
         self.pipe = og.WhisperPipeline(model_dir, device=device)
 
-    def transcribe(self, audio):
-        return self.pipe.generate(audio).texts[0].strip()
+    def transcribe(self, audio, prompt=None):
+        # Omit initial_prompt rather than pass "" for no context: openvino-genai
+        # 2026.3 decodes an empty prompt differently from none at all.
+        kw = {"initial_prompt": prompt} if prompt else {}
+        return self.pipe.generate(audio, **kw).texts[0].strip()
 
 
 def memory_headroom():
@@ -491,11 +575,11 @@ def _gpu_worker(conn, model_dir, device):
     conn.send(("ready", backend.label))
     while True:
         try:
-            audio = conn.recv()
+            audio, prompt = conn.recv()
         except (EOFError, OSError):  # daemon went away
             os._exit(0)
         try:
-            conn.send(("ok", backend.transcribe(audio)))
+            conn.send(("ok", backend.transcribe(audio, prompt)))
         except Exception as exc:
             # One failure means the VM is banned; every later call would fail
             # too. Report and die so the daemon can start a fresh process.
@@ -538,9 +622,9 @@ class GpuWorker:
             self.proc.join(timeout=1)
             return "err", f"worker died (exit {self.proc.exitcode})"
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, prompt=None):
         try:
-            self.conn.send(audio)
+            self.conn.send((audio, prompt))
         except OSError as exc:
             self.kill()
             raise RuntimeError(f"worker unreachable: {exc}") from None
@@ -617,7 +701,7 @@ class Transcriber:
         gpu = self.gpu
         return gpu.label if gpu else FasterWhisperBackend.label
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, prompt=None):
         gpu = self.gpu
         if gpu is not None:
             try:
@@ -627,14 +711,14 @@ class Transcriber:
                     # reference assignment, atomic under the GIL, so no lock.
                     self.inflight = gpu
                     try:
-                        return gpu.transcribe(audio)
+                        return gpu.transcribe(audio, prompt)
                     finally:
                         self.inflight = None
             except Exception as exc:
                 self._gpu_failed(gpu, exc)
         # Re-run on CPU rather than drop it: the phrase that killed the GPU
         # still gets typed.
-        return self._cpu().transcribe(audio)
+        return self._cpu().transcribe(audio, prompt)
 
     def recycle_gpu(self, reason):
         """Kill a wedged in-flight GPU worker so it can't stall later phrases.
@@ -739,6 +823,7 @@ class Session:
         self.buf_lock = threading.Lock()
         self.stopping = threading.Event()
         self.spoke = False  # emitted anything yet? controls leading space
+        self.typed = ""  # everything typed this session: the decoder's context
         self.carry = None  # tail of the last "silent" chunk, see _commit
         self.raw = bytearray() if DEBUG_DIR else None  # whole session, debug
         self.events = []  # debug log lines
@@ -860,12 +945,31 @@ class Session:
         except Exception as exc:  # diagnostics must never break dictation
             print(f"debug save failed: {exc}", file=sys.stderr, flush=True)
 
+    def _decode(self, audio):
+        """Transcribe one phrase, with the session's typed text as context.
+
+        A prompted decode that echoes the prompt or loops on a clause is
+        thrown away and the phrase decoded again cold. That costs one extra
+        decode on the rare bad phrase, and leaves it no worse than with
+        DICTATE_CONTEXT=0.
+        """
+        prompt = prompt_tail(self.typed) if CONTEXT else None
+        text = self.backend.transcribe(audio, prompt)
+        if prompt and text and (echoes_prompt(text, prompt)
+                                or repeats_clause(text)):
+            print(f"context rejected, re-decoding cold: {text!r}", flush=True)
+            self._debug(f"context rejected {text!r}")
+            text = self.backend.transcribe(audio)
+        return text
+
     def _emit(self, audio):
-        text = self.backend.transcribe(audio)
+        text = self._decode(audio)
         self._debug(f"typed {audio.size / SR:.2f}s -> {text!r}")
         if not text:
             return
-        type_text((" " if self.spoke else "") + text)
+        text = (" " if self.spoke else "") + text
+        type_text(text)
+        self.typed += text
         self.spoke = True
         # After typing: diagnostics must not sit between speech and keystrokes.
         threading.Thread(

@@ -408,7 +408,7 @@ one: Whisper normally feeds each 30s window's output forward as context, so a
 loop in one window **propagates** — the well-documented hallucination cascade.
 
 Cost of the guard: no cross-phrase context, so capitalization at phrase joins is
-occasionally wrong. Accepted — a stray capital is cosmetic, a repetition loop is
+occasionally wrong (`DICTATE_CONTEXT=1` adds some back; see below). Accepted — a stray capital is cosmetic, a repetition loop is
 a wall of garbage.
 
 Trigger in practice is low-information audio (silence, noise, music, coughing).
@@ -549,3 +549,56 @@ against a flat curve — so it loses again on anything longer. Not pursued.
 Harness kept in the session scratchpad (`sweep.py`, `compare.sh`,
 `bench_moonshine.py`, `bench_whisper.py`); models cached under
 `~/.cache/moonshine_voice` (665MB) — delete if not revisiting.
+
+### Session context as the Whisper prompt — opt-in, not default (2026-11-29)
+
+`DICTATE_CONTEXT=1` passes the last ~200 characters typed this session as
+Whisper's prompt (`initial_prompt`). It changes only what the decoder sees:
+cuts, carry and `MIN_SPEECH_MS` are untouched, and
+`condition_on_previous_text=False` stays, so a loop still can't propagate.
+`openvino-genai` 2026.3 honours `initial_prompt` on GPU (verified: a prompt
+naming OpenVINO/btrfs turned "open VNO"/"BTRFS" into "OpenVINO"/"btrfs"). An
+empty-string prompt decodes differently from no prompt, so it is omitted rather
+than sent empty.
+
+Replayed through the daemon's own segmentation, off vs on interleaved per
+phrase: `dictation-sample.wav` (the only real voice; there are no saved
+`DICTATE_DEBUG_DIR` sessions) plus 9 espeak-ng/flite dictations with known text.
+TTS WER is high in absolute terms, so the rows only mean something compared
+against each other:
+
+| | CPU beam=5 off | on | iGPU greedy off | on |
+|---|---|---|---|---|
+| word errors, 179 TTS words | 45 | 46 | 40 | 43 |
+| median per-phrase cost | | +112ms (~4%) | | +12ms (noise) |
+
+*(CPU absolute times ran ~2x the usual 1.45s: another process held 5 cores
+throughout. The deltas are interleaved, so they are fair.)*
+
+What changed, read phrase by phrase:
+
+- **Better:** sentence flow at joins — "Is that dropping audio…?" became
+  "is that dropping audio…." and "because" became "Because" after a period. Words split by a
+  cut were recovered on the real voice ("or the fan is on" became "back or the fan is on").
+  A spelling, once learned, sticks: "Shit one / Chibon" became "Shimon" every time.
+- **Worse:** the same stickiness spreads mistakes. espeak's "Rajesh Iyer" was misheard as
+  "Rania Shihaya" in the first phrase; with context on, later correct "Rajesh"
+  became "Rania" or "Rana Shihaya" in 2-3 phrases per run on CPU. One term went the
+  wrong way on GPU ("OpenVINO" became "open being a").
+- **Stop-flush near-silence** (fragments, mumble, faint word with 115-576ms of
+  speech, alone in `Session.stop`'s flush): no prompted decode invented
+  text; a cold phantom "and" became empty on CPU. Breath, cough, clicks and hiss
+  never reach the decoder at all — `MIN_SPEECH_MS` drops them first.
+
+**Echo guard.** A prompted result that repeats a 5-word run of the prompt, opens by
+re-hearing the prompt's last 2-3 words, or repeats a 3+-word clause, is decoded
+again without the prompt. Across 88 prompted decodes it fired on one true
+echo (real voice, GPU: "…Same back." then "Same background noise.") and on a
+sentence the TTS speaker really did say twice, which is a false alarm that costs one extra decode
+(+3s CPU, +0.9s GPU) and leaves the text unchanged.
+
+Off by default because the measured gain is mostly casing, and the new
+failure, a plausible wrong name, is the kind that reads past unnoticed (the
+`base.en` lesson above). Worth a real-voice trial: it should help most where
+early mentions of a name or term come out right.
+
