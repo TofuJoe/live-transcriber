@@ -637,6 +637,24 @@ thing to watch in real use: 40 decodes with none is encouraging, not proof.
 **Method note:** a benchmark script without an `if __name__ == "__main__"` guard
 ran twice in parallel, tripling the times. Guard it, and check that it ran once.
 
+### Reading the window: OCR, not accessibility (2026-12-27)
+
+Terminals hand their text over on the accessibility bus for nothing (~0.1s). Other
+apps don't unless accessibility is switched on, each in its own way, tested on
+isolated copies: Firefox needs `GNOME_ACCESSIBILITY=1`; Chrome, Edge, Slack and
+Discord need `ACCESSIBILITY_ENABLED=1` **and** `--force-renderer-accessibility`;
+Teams under Wine has nothing. It also costs all the time: on a 9,000-message page
+Chrome went from 630 to 960 MB and built it 2-4x slower (`=basic` is cheaper).
+So everything but terminals is OCR, which sees only what is visible.
+
+Tesseract on dense chat text, 540px strips on 4 threads: ~0.6s for 1920x1080, ~1.4s
+for 3840x2160 (4s of CPU), ~0.3s when nothing changed, since strips are remembered.
+All 10 test names were read. Confidence alone let misreadings through
+("Ouillfeather"), so look-alike spellings are merged into the best supported one.
+
+**Method notes:** a stress test that never checked its captures passed on 1,283
+empty ones. A headless GNOME session has no keyboard, so no window is "active" there.
+
 ### Mending phrase seams (2026-11-29)
 
 Each phrase is decoded as a whole utterance, so a pause mid-sentence shows up

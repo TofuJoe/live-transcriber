@@ -104,7 +104,6 @@ CONTEXT_CHARS = 200
 SCREEN = os.environ.get("DICTATE_SCREEN", "0") == "1"
 SCREEN_HELPER = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "screen-words.py")
-SCREEN_TIMEOUT_S = 2
 VOCAB_FILE = os.environ.get(
     "DICTATE_VOCAB", os.path.expanduser("~/.config/voice-dictation/vocabulary.txt"))
 GLOSSARY_CHARS = 350  # with CONTEXT_CHARS, still inside Whisper's 223 tokens
@@ -318,20 +317,6 @@ def load_vocab():
         return []
     except (OSError, UnicodeDecodeError) as exc:
         print(f"cannot read {VOCAB_FILE}: {exc}", file=sys.stderr, flush=True)
-        return []
-
-
-def screen_words():
-    """Distinctive words in the active window, [] if it can't be read in time."""
-    try:
-        out = subprocess.run(
-            [SCREEN_HELPER], capture_output=True, text=True,
-            timeout=SCREEN_TIMEOUT_S,
-        )
-        return out.stdout.split()
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"screen words unavailable: {type(exc).__name__}",
-              file=sys.stderr, flush=True)
         return []
 
 
@@ -974,8 +959,9 @@ class Session:
         self.typed = ""  # everything typed this session: the decoder's context
         self.vocab = load_vocab()
         self.glossary = glossary([], self.vocab)
-        self.screen_reader = None
-        self._refresh_screen()
+        self.screen = None
+        if SCREEN:
+            self._start_screen()
         self.held = ""  # full stop withheld from the last phrase, see join_phrase
         self.last_out = ""  # last phrase typed, for the clipboard
         self.carry = None  # tail of the last "silent" chunk, see _commit
@@ -997,25 +983,45 @@ class Session:
         self.worker.start()
         self.typist.start()
 
-    def _refresh_screen(self):
-        """Re-read the active window for the glossary, unless a read is running.
-
-        Called as each phrase starts, so the glossary follows window switches and
-        new text in the same window. In the background: neither the mic nor the
-        phrase detector may wait for another app. It takes ~0.2s, so it lands well
-        before the phrase ends; one that doesn't uses the previous glossary.
-        """
-        if not SCREEN or (self.screen_reader and self.screen_reader.is_alive()):
+    def _start_screen(self):
+        """Start the window reader. It sends a line of words after each read, and
+        reads when the session starts, on a window switch, and when asked."""
+        try:
+            self.screen = subprocess.Popen(
+                [SCREEN_HELPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                bufsize=0)
+        except OSError as exc:
+            print(f"screen words unavailable: {exc}", file=sys.stderr, flush=True)
             return
-        self.screen_reader = threading.Thread(target=self._read_screen, daemon=True)
-        self.screen_reader.start()
+        threading.Thread(target=self._screen_loop, daemon=True).start()
 
-    def _read_screen(self):
-        words = screen_words()
-        new = glossary(words, self.vocab)
-        if new != self.glossary:
-            self.glossary = new
-            print(f"screen: {len(words)} words for the glossary", flush=True)
+    def _screen_loop(self):
+        # On its own thread: neither the mic nor the phrase detector may wait for
+        # another app. A phrase that ends before the read does uses the last words.
+        for line in self.screen.stdout:
+            words = line.decode("utf-8", "replace").split()
+            new = glossary(words, self.vocab)
+            if new != self.glossary:
+                self.glossary = new
+                print(f"screen: {len(words)} words for the glossary", flush=True)
+        self.glossary = glossary([], self.vocab)  # it's gone; so are its words
+
+    def _refresh_screen(self):
+        """Ask for a fresh read, as each phrase starts: the window may have changed."""
+        if self.screen:
+            try:
+                self.screen.stdin.write(b"\n")
+            except (OSError, ValueError):
+                pass  # it died; _screen_loop has dropped its words
+
+    def _stop_screen(self):
+        if self.screen:
+            try:
+                self.screen.stdin.close()
+                self.screen.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                self.screen.kill()
+                self.screen.wait()
 
     def _read_loop(self):
         # Read to EOF, not until stopping: stop() terminates parecord, which
@@ -1238,6 +1244,7 @@ class Session:
         # wedged backend can't hold the toggle hostage forever; the typist is a
         # daemon thread and keeps draining if we give up early.
         self.typist.join(timeout=backlog + 30)
+        self._stop_screen()
         if self.typist.is_alive():
             # Wedged in a backend call, not merely slow: the join already gave
             # the backlog its full realtime budget plus 30s. Kill the in-flight

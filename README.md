@@ -88,7 +88,7 @@ systemctl --user restart dictation
 | `DICTATE_VAD_GAIN` | `8` | Most the pause detector boosts a quiet mic; capped so it never clips |
 | `DICTATE_VAD_THRESHOLD` | `0.35` | Raise it if phrases never end; lower it if soft words go missing |
 | `DICTATE_CONTEXT` | `0` | `1` decodes each phrase with the session's last ~200 typed characters as context: better casing at phrase joins, but an early misheard name can spread |
-| `DICTATE_SCREEN` | `0` | `1` reads the active window as you start each phrase, so it follows window switches, and gives Whisper its unusual words (names, jargon) as a spelling hint. Works in the terminal and GTK apps; the text is never logged or saved |
+| `DICTATE_SCREEN` | `0` | `1` reads the active window while you dictate, following window switches, and gives Whisper its unusual words (names, jargon) as a spelling hint. Terminals are read as text, every other app by OCR on a picture of the window; neither is ever logged or saved. Needs the GNOME extension that `install.sh` adds, loaded at the next login |
 | `DICTATE_VOCAB` | `~/.config/voice-dictation/vocabulary.txt` | Your own terms, one per line, always given to Whisper as a spelling hint |
 | `DICTATE_DEBUG_DIR` | unset | Saves each session's audio and a cut/drop/typed log here, for replaying a misheard dictation |
 
@@ -166,6 +166,7 @@ contained to that one phrase. See findings.
 ```
 src/dictate-server.py          resident daemon
 src/screen-words.py            picks unusual words from the active window (DICTATE_SCREEN)
+src/gnome-extension/           gives screen-words.py a picture of the focused window
 src/xe-unbind-fix.c            GPU memory leak workaround, preloaded into the worker
 bin/dictate-toggle             hotkey client
 bin/dictate-backend            switch CPU <-> iGPU backend

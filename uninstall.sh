@@ -14,6 +14,8 @@ systemctl --user daemon-reload
 say "Removing files"
 rm -rf "$HOME/.local/share/voice-dictation"
 rm -f "$HOME/.local/bin/dictate-toggle"
+gnome-extensions disable dictation-window@local 2>/dev/null || true
+rm -rf "$HOME/.local/share/gnome-shell/extensions/dictation-window@local"
 
 say "Unbinding hotkey"
 KEYPATH=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/dictation/

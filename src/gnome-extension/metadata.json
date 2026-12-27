@@ -1,0 +1,7 @@
+{
+  "uuid": "dictation-window@local",
+  "name": "Dictation Window",
+  "description": "Gives the dictation service, and only it, a picture of the focused window while you dictate, so names and jargon on screen can be spelled right. Nothing is saved.",
+  "shell-version": ["50"],
+  "url": ""
+}

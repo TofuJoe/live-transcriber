@@ -26,7 +26,8 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------- packages
 say "Checking dependencies"
 missing=()
-for pkg in ydotool pipewire-utils libnotify libcanberra-gtk3 wl-clipboard glib2 python3 words; do
+for pkg in ydotool pipewire-utils libnotify libcanberra-gtk3 wl-clipboard glib2 python3 words \
+  python3-gobject at-spi2-core tesseract-libs tesseract-langpack-eng leptonica; do
   rpm -q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
 done
 if ((${#missing[@]})); then
@@ -95,6 +96,20 @@ install -m 0755 "$REPO/bin/dictate-backend" "$BIN/dictate-backend"
 sed -e "s/@MODEL@/$MODEL/" -e "s/@MODE@/$MODE/" \
     -e "s/@BACKEND@/$BACKEND/" -e "s|@OV_DEVICE@|$OV_DEVICE|" \
   "$REPO/systemd/dictation.service" > "$UNIT/dictation.service"
+
+# ------------------------------------------------------ GNOME extension
+# Pictures of the focused window for DICTATE_SCREEN=1; it answers nobody else.
+EXT=dictation-window@local
+EXTDIR="$HOME/.local/share/gnome-shell/extensions/$EXT"
+mkdir -p "$EXTDIR"
+install -m 0644 "$REPO"/src/gnome-extension/* "$EXTDIR/"
+enabled=$(gsettings get org.gnome.shell enabled-extensions)
+if [[ "$enabled" != *"'$EXT'"* ]]; then
+  [[ "$enabled" == "@as []" ]] && enabled="['$EXT']" || enabled="${enabled%]}, '$EXT']"
+  gsettings set org.gnome.shell enabled-extensions "$enabled"
+fi
+gnome-extensions info "$EXT" >/dev/null 2>&1 \
+  || say "Log out and back in once so GNOME loads the window-reading extension"
 
 # --------------------------------------------------------------- hotkey
 say "Binding hotkey: $HOTKEY"
