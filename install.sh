@@ -89,6 +89,7 @@ fi
 # ----------------------------------------------------------------- files
 say "Installing daemon and client"
 install -m 0644 "$REPO/src/dictate-server.py" "$SHARE/dictate-server.py"
+install -m 0755 "$REPO/src/screen-words.py" "$SHARE/screen-words.py"
 install -m 0755 "$REPO/bin/dictate-toggle" "$BIN/dictate-toggle"
 install -m 0755 "$REPO/bin/dictate-backend" "$BIN/dictate-backend"
 sed -e "s/@MODEL@/$MODEL/" -e "s/@MODE@/$MODE/" \

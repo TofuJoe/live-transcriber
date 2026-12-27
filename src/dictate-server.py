@@ -95,6 +95,19 @@ CONTEXT = os.environ.get("DICTATE_CONTEXT", "0") == "1"
 # two -- enough for spellings and flow, short enough that a longer prompt can't
 # start steering content.
 CONTEXT_CHARS = 200
+# Glossary. Whisper spells a name or a piece of jargon right far more often when
+# its prompt already contains it. Two sources, both off unless asked for: words
+# read from the active window when a session starts (DICTATE_SCREEN=1), and a file
+# of your own, one term per line. Unlike CONTEXT these are spelled correctly to
+# begin with, so they can't spread a mishearing; the risk is a term typed that was
+# never said. Screen words stay in memory: never logged, never saved.
+SCREEN = os.environ.get("DICTATE_SCREEN", "0") == "1"
+SCREEN_HELPER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "screen-words.py")
+SCREEN_TIMEOUT_S = 2
+VOCAB_FILE = os.environ.get(
+    "DICTATE_VOCAB", os.path.expanduser("~/.config/voice-dictation/vocabulary.txt"))
+GLOSSARY_CHARS = 350  # with CONTEXT_CHARS, still inside Whisper's 223 tokens
 # A prompted decode that shares this many consecutive words with its prompt is
 # taken to be echoing it rather than transcribing. Dictation rarely repeats a
 # 5-word run verbatim, and a false alarm only costs one unprompted re-decode.
@@ -293,6 +306,43 @@ def prompt_tail(text):
         space = tail.find(" ")
         text = tail[space + 1:] if space >= 0 else tail
     return text or None
+
+
+def load_vocab():
+    """Terms from VOCAB_FILE, one per line; # starts a comment."""
+    try:
+        with open(VOCAB_FILE) as f:
+            lines = (line.split("#", 1)[0].strip() for line in f)
+            return [line for line in lines if line]
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read {VOCAB_FILE}: {exc}", file=sys.stderr, flush=True)
+        return []
+
+
+def screen_words():
+    """Distinctive words in the active window, [] if it can't be read in time."""
+    try:
+        out = subprocess.run(
+            [SCREEN_HELPER], capture_output=True, text=True,
+            timeout=SCREEN_TIMEOUT_S,
+        )
+        return out.stdout.split()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"screen words unavailable: {type(exc).__name__}",
+              file=sys.stderr, flush=True)
+        return []
+
+
+def glossary(screen, vocab):
+    """Prompt sentence listing the terms, or None. The user's own terms come last,
+    where they weigh most, and are the last to be cut when it runs too long."""
+    own = {v.lower() for v in vocab}
+    terms = [w for w in screen if w.lower() not in own] + vocab
+    while terms and sum(len(t) + 2 for t in terms) > GLOSSARY_CHARS:
+        terms.pop(0)
+    return f"Glossary: {', '.join(terms)}." if terms else None
 
 
 def _words(text):
@@ -922,6 +972,13 @@ class Session:
         self.stopping = threading.Event()
         self.spoke = False  # emitted anything yet? controls leading space
         self.typed = ""  # everything typed this session: the decoder's context
+        vocab = load_vocab()
+        self.glossary = glossary([], vocab)
+        if SCREEN:
+            # In the background: the mic must not wait for another app. Phrases
+            # finished before it lands just go without.
+            threading.Thread(
+                target=self._read_screen, args=(vocab,), daemon=True).start()
         self.held = ""  # full stop withheld from the last phrase, see join_phrase
         self.last_out = ""  # last phrase typed, for the clipboard
         self.carry = None  # tail of the last "silent" chunk, see _commit
@@ -942,6 +999,11 @@ class Session:
         self.reader.start()
         self.worker.start()
         self.typist.start()
+
+    def _read_screen(self, vocab):
+        words = screen_words()
+        self.glossary = glossary(words, vocab)
+        print(f"screen: {len(words)} words for the glossary", flush=True)
 
     def _read_loop(self):
         # Read to EOF, not until stopping: stop() terminates parecord, which
@@ -1046,14 +1108,16 @@ class Session:
             print(f"debug save failed: {exc}", file=sys.stderr, flush=True)
 
     def _decode(self, audio):
-        """Transcribe one phrase, with the session's typed text as context.
+        """Transcribe one phrase, with the glossary and the session's typed
+        text as context.
 
         A prompted decode that echoes the prompt or loops on a clause is
         thrown away and the phrase decoded again cold. That costs one extra
         decode on the rare bad phrase, and leaves it no worse than with
-        DICTATE_CONTEXT=0.
+        no context at all.
         """
-        prompt = prompt_tail(self.typed + self.held) if CONTEXT else None
+        tail = prompt_tail(self.typed + self.held) if CONTEXT else None
+        prompt = " ".join(p for p in (self.glossary, tail) if p) or None
         text = self.backend.transcribe(audio, prompt)
         if prompt and text and (echoes_prompt(text, prompt)
                                 or repeats_clause(text)):

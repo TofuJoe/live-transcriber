@@ -610,6 +610,33 @@ failure, a plausible wrong name, is the kind that reads past unnoticed (the
 `base.en` lesson above). Worth a real-voice trial: it should help most where
 early mentions of a name or term come out right.
 
+### Glossary prompt, and medium.en — the glossary wins (2026-12-26)
+
+`DICTATE_SCREEN=1` prompts Whisper with unusual words from the active window, and
+`vocabulary.txt` with your own. Tested on the iGPU, one model at a time: 10
+sentences (7 full of jargon, 3 plain) x 2 TTS voices, with a 26-term glossary
+holding the 20 terms spoken plus 6 that were not:
+
+| | small.en | small.en + glossary | medium.en | medium.en + glossary |
+|---|---|---|---|---|
+| word errors, of 230 | 54 | **29** | 50 | **21** |
+| terms spelled right, of 40 | 13 | 31 | 15 | 32 |
+| glossary terms typed but not said | 0 | 0 | 0 | 0 |
+| median per phrase | 0.61s* | 0.64s* | 2.03s | 2.12s |
+| GPU memory held | 0.67 GB | | 1.45 GB | |
+
+*(\* one voice only.)* The glossary does more than the bigger model, for ~30ms
+instead of ~1.4s. medium.en on top saves 8 more errors, but makes every phrase
+three times slower, so `small.en` stays.
+
+**Read these as a best case.** Every spoken term was in the glossary, which a real
+window won't manage, and the voices are synthetic. On the one real recording,
+which has no jargon, the glossary changed only punctuation. Insertions are the
+thing to watch in real use: 40 decodes with none is encouraging, not proof.
+
+**Method note:** a benchmark script without an `if __name__ == "__main__"` guard
+ran twice in parallel, tripling the times. Guard it, and check that it ran once.
+
 ### Mending phrase seams (2026-11-29)
 
 Each phrase is decoded as a whole utterance, so a pause mid-sentence shows up
