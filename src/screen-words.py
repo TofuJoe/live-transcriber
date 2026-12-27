@@ -87,10 +87,16 @@ def stems(w):
 def pick(text):
     """The distinctive words of `text`, best last, within the prompt budget."""
     seen = list(candidates(text))
+    acronyms = {w for line in text.splitlines() if re.search(r"[a-z]{2}", line)
+                for w in candidates(line) if w.isupper() and len(w) >= 4}
     parts = {p for w in seen for p in w.lower().split("-")}
     common = common_words({s for p in parts for s in stems(p)})
 
     def ordinary(word):
+        # GNOME is not a gnome: capitals mark a name the dictionary hides. In a
+        # line of nothing but capitals they mark a heading, so they don't count.
+        if word in acronyms:
+            return False
         return all(any(s in common for s in stems(p))
                    for p in word.lower().split("-"))
 
