@@ -64,11 +64,13 @@ if [[ "$BACKEND" == "openvino" ]]; then
   # Intel GPU compute stack: OpenCL + Level Zero. /dev/dri/renderD128 is
   # world-readable on Fedora, so no group membership is needed.
   ovpkgs=()
-  for pkg in intel-compute-runtime intel-level-zero oneapi-level-zero; do
+  for pkg in intel-compute-runtime intel-level-zero oneapi-level-zero gcc; do
     rpm -q "$pkg" >/dev/null 2>&1 || ovpkgs+=("$pkg")
   done
   ((${#ovpkgs[@]})) && sudo dnf install -y "${ovpkgs[@]}"
   "$SHARE/venv/bin/pip" install --quiet openvino openvino-genai
+  # Works around a driver bug that leaks GPU memory; see the source for details.
+  gcc -O2 -Wall -shared -fPIC -o "$SHARE/xe-unbind-fix.so" "$REPO/src/xe-unbind-fix.c" -ldl
   if [[ ! -d "$SHARE/ov-model" ]]; then
     say "Downloading $OV_REPO (~245MB)"
     "$SHARE/venv/bin/python" - <<PY

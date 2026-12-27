@@ -436,6 +436,14 @@ contains any loop to a single phrase.
 
 ---
 
+### GPU memory leak on xe — a driver bug, not ours (2026-12-26)
+
+Every phrase leaked ~97 MB of GPU memory, 2s or 24s alike, until the worker died.
+Intel's OpenCL driver passes an invalid PAT index when unmapping on Gen12, the
+kernel refuses, and the buffer stays mapped. `src/xe-unbind-fix.c`, preloaded into
+the worker, corrects it. Cause, evidence and the upstream patch:
+[upstream/xe-unbind-pat-index.md](upstream/xe-unbind-pat-index.md).
+
 ## Benchmarking discipline
 
 Two wrong conclusions were published to the user before being caught. Both from

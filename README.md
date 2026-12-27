@@ -163,12 +163,14 @@ contained to that one phrase. See findings.
 
 ```
 src/dictate-server.py          resident daemon
+src/xe-unbind-fix.c            GPU memory leak workaround, preloaded into the worker
 bin/dictate-toggle             hotkey client
 bin/dictate-backend            switch CPU <-> iGPU backend
 systemd/dictation.service      user service (templated)
 systemd/ydotool-override.conf  system drop-in (templated)
 install.sh                     deploys all of the above
 docs/findings.md               measurements behind every tuning decision
+docs/upstream/                 driver bug report and patch for the xe team
 ```
 
 ## License

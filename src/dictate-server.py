@@ -46,6 +46,9 @@ OV_MODEL_DIR = os.environ.get(
     os.path.expanduser("~/.local/share/voice-dictation/ov-model"),
 )
 OV_DEVICE = os.environ.get("DICTATE_OV_DEVICE", "GPU")
+# Preloaded into the GPU worker so Intel's driver can free GPU memory; without it
+# every phrase leaks ~97 MB. See src/xe-unbind-fix.c for the bug and its expiry.
+XE_FIX = os.path.expanduser("~/.local/share/voice-dictation/xe-unbind-fix.so")
 # Opt-in: save each session's raw audio and a log of every cut, drop and typed
 # phrase here, so a misheard dictation can be replayed offline.
 DEBUG_DIR = os.environ.get("DICTATE_DEBUG_DIR")
@@ -689,7 +692,19 @@ class GpuWorker:
             name="dictate-gpu",
             daemon=True,
         )
-        self.proc.start()
+        # The loader reads LD_PRELOAD at exec, so set it just for the spawn.
+        preload = os.environ.get("LD_PRELOAD")
+        if os.path.exists(XE_FIX):
+            os.environ["LD_PRELOAD"] = f"{XE_FIX} {preload or ''}".strip()
+        else:
+            print(f"{XE_FIX} missing: GPU memory may leak", flush=True)
+        try:
+            self.proc.start()
+        finally:
+            if preload is None:
+                os.environ.pop("LD_PRELOAD", None)
+            else:
+                os.environ["LD_PRELOAD"] = preload
         child.close()
         kind, msg = self._reply(GPU_LOAD_TIMEOUT_S)
         if kind != "ready":
