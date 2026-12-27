@@ -40,8 +40,8 @@ MAX_CHARS = 200
 DEADLINE_S = 0.8  # looking for a terminal in the active window
 TAIL_CHARS = 6000  # a terminal's newest text is what gets discussed
 
-OCR_THREADS = 4
-STRIP_PX = 540  # the window is read in strips this tall, side by side in threads
+OCR_THREADS = 6
+STRIP_PX = 360  # the window is read in strips this tall, side by side in threads
 OVERLAP_PX = 40  # taller than a line, so one cut by a strip is whole in the next
 OCR_BUDGET_S = 3  # strips not started by then are skipped, topmost first
 MIN_CONF = 80  # of 100. A misread name is worse than none: it teaches the misreading

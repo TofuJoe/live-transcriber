@@ -649,6 +649,9 @@ So everything but terminals is OCR, which sees only what is visible.
 
 Tesseract on dense chat text, 540px strips on 4 threads: ~0.6s for 1920x1080, ~1.4s
 for 3840x2160 (4s of CPU), ~0.3s when nothing changed, since strips are remembered.
+Now 360px strips on 6 threads: ~0.2s sooner on big windows for 25-30% more CPU, same
+accuracy (two runs per size). 540px made only 4 strips of a 2160px screen. Tiles were
+rejected: vertical cuts go through words, and can part a password from its label.
 All 10 test names were read. Confidence alone let misreadings through
 ("Ouillfeather"), so look-alike spellings are merged into the best supported one.
 
