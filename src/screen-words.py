@@ -35,8 +35,8 @@ import time
 os.environ["OMP_THREAD_LIMIT"] = "1"  # one thread per strip beats many on one
 
 WORDS_FILE = "/usr/share/dict/words"
-MAX_WORDS = 25
-MAX_CHARS = 200
+MAX_WORDS = 60
+MAX_CHARS = 480  # the daemon's GLOSSARY_CHARS, which trims further if it must
 DEADLINE_S = 0.8  # looking for a terminal in the active window
 TAIL_CHARS = 6000  # a terminal's newest text is what gets discussed
 

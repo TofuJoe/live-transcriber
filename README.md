@@ -102,7 +102,7 @@ there is nothing to restart.
 Environment=DICTATE_SCREEN=1
 ```
 
-While you dictate, a helper reads the focused window, picks out up to 25 unusual
+While you dictate, a helper reads the focused window, picks out up to 60 unusual
 words, and hands them to Whisper as a glossary. It reads again as each phrase
 starts and whenever you switch windows. Terminals give their exact text; every
 other app is read by OCR on a picture of the window, so only what is visible
@@ -110,7 +110,9 @@ counts.
 
 In a synthetic-voice test full of jargon, a glossary cut word errors from 54 to
 29 of 230 and added about 30ms per phrase. That is a best case, because every
-term spoken was in the glossary. See [docs/findings.md](docs/findings.md).
+term spoken was in the glossary. The list is as long as Whisper's prompt allows;
+when a window has more, repeated and recent words win. See
+[docs/findings.md](docs/findings.md).
 
 **Privacy.** The reading happens on your machine, and only while a session is
 running.

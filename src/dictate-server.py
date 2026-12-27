@@ -106,7 +106,9 @@ SCREEN_HELPER = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "screen-words.py")
 VOCAB_FILE = os.environ.get(
     "DICTATE_VOCAB", os.path.expanduser("~/.config/voice-dictation/vocabulary.txt"))
-GLOSSARY_CHARS = 350  # with CONTEXT_CHARS, still inside Whisper's 223 tokens
+# Jargon runs ~2.3-2.6 chars a token, so this stays inside Whisper's 223 tokens, with
+# CONTEXT_CHARS too when that is on. Past the limit, names start going missing again.
+GLOSSARY_CHARS = 350 if CONTEXT else 480
 # A prompted decode that shares this many consecutive words with its prompt is
 # taken to be echoing it rather than transcribing. Dictation rarely repeats a
 # 5-word run verbatim, and a false alarm only costs one unprompted re-decode.

@@ -637,6 +637,25 @@ thing to watch in real use: 40 decodes with none is encouraging, not proof.
 **Method note:** a benchmark script without an `if __name__ == "__main__"` guard
 ran twice in parallel, tripling the times. Guard it, and check that it ran once.
 
+### Glossary length: fill the prompt (2026-12-27)
+
+The first limit, 25 words or 200 characters, dropped half the terms on a dense
+technical page. 20 sentences (14 jargon, 6 plain) x 3 TTS voices, small.en on the
+iGPU, with the words picked from a made-up 18-line runbook:
+
+| glossary | tokens | word errors, of 534 | terms right, of 54 | median |
+|---|---|---|---|---|
+| none | 0 | 145 | 4 | 0.82s |
+| 20 words (old limit) | 75 | 76 | 34 | 0.83s |
+| 37 words | 135 | 57 | 45 | 0.87s |
+| 40 words (all it had) | 147 | **52** | **51** | 0.84s |
+| those 40 + 22 unrelated | 220 | 58 | 48 | 0.88s |
+
+Unrelated words cost a little, far less than leaving out the right ones. One term was
+typed but not said, at the old limit; none with the longer lists. Over 223 tokens
+(335 tried, 4 clips) nothing fails, but names are misspelled again. So the limit is
+now 60 words or 480 characters, 350 with `DICTATE_CONTEXT=1`, which shares the prompt.
+
 ### Reading the window: OCR, not accessibility (2026-12-27)
 
 Terminals hand their text over on the accessibility bus for nothing (~0.1s). Other
