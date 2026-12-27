@@ -97,7 +97,7 @@ CONTEXT = os.environ.get("DICTATE_CONTEXT", "0") == "1"
 CONTEXT_CHARS = 200
 # Glossary. Whisper spells a name or a piece of jargon right far more often when
 # its prompt already contains it. Two sources, both off unless asked for: words
-# read from the active window when a session starts (DICTATE_SCREEN=1), and a file
+# read from the active window as each phrase starts (DICTATE_SCREEN=1), and a file
 # of your own, one term per line. Unlike CONTEXT these are spelled correctly to
 # begin with, so they can't spread a mishearing; the risk is a term typed that was
 # never said. Screen words stay in memory: never logged, never saved.
@@ -972,13 +972,10 @@ class Session:
         self.stopping = threading.Event()
         self.spoke = False  # emitted anything yet? controls leading space
         self.typed = ""  # everything typed this session: the decoder's context
-        vocab = load_vocab()
-        self.glossary = glossary([], vocab)
-        if SCREEN:
-            # In the background: the mic must not wait for another app. Phrases
-            # finished before it lands just go without.
-            threading.Thread(
-                target=self._read_screen, args=(vocab,), daemon=True).start()
+        self.vocab = load_vocab()
+        self.glossary = glossary([], self.vocab)
+        self.screen_reader = None
+        self._refresh_screen()
         self.held = ""  # full stop withheld from the last phrase, see join_phrase
         self.last_out = ""  # last phrase typed, for the clipboard
         self.carry = None  # tail of the last "silent" chunk, see _commit
@@ -1000,10 +997,25 @@ class Session:
         self.worker.start()
         self.typist.start()
 
-    def _read_screen(self, vocab):
+    def _refresh_screen(self):
+        """Re-read the active window for the glossary, unless a read is running.
+
+        Called as each phrase starts, so the glossary follows window switches and
+        new text in the same window. In the background: neither the mic nor the
+        phrase detector may wait for another app. It takes ~0.2s, so it lands well
+        before the phrase ends; one that doesn't uses the previous glossary.
+        """
+        if not SCREEN or (self.screen_reader and self.screen_reader.is_alive()):
+            return
+        self.screen_reader = threading.Thread(target=self._read_screen, daemon=True)
+        self.screen_reader.start()
+
+    def _read_screen(self):
         words = screen_words()
-        self.glossary = glossary(words, vocab)
-        print(f"screen: {len(words)} words for the glossary", flush=True)
+        new = glossary(words, self.vocab)
+        if new != self.glossary:
+            self.glossary = new
+            print(f"screen: {len(words)} words for the glossary", flush=True)
 
     def _read_loop(self):
         # Read to EOF, not until stopping: stop() terminates parecord, which
@@ -1193,7 +1205,10 @@ class Session:
                 audio = self._snapshot()
                 if audio.size < SR:
                     continue
+                was_speaking = speech_seen
                 cut, speech_seen = find_commit_point(audio, speech_seen)
+                if speech_seen and not was_speaking:
+                    self._refresh_screen()
                 if cut and cut > 0:
                     self._commit(self._take(cut))
             except Exception as exc:

@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Print the distinctive words visible in the active window, one per line.
 
-Run by dictate-server.py when a session starts (DICTATE_SCREEN=1), so Whisper can
+Run by dictate-server.py as each phrase starts (DICTATE_SCREEN=1), so Whisper can
 be told how the names and jargon on screen are spelled. Least useful word first:
 the end of a Whisper prompt carries the most weight.
 

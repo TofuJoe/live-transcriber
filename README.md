@@ -88,7 +88,7 @@ systemctl --user restart dictation
 | `DICTATE_VAD_GAIN` | `8` | Most the pause detector boosts a quiet mic; capped so it never clips |
 | `DICTATE_VAD_THRESHOLD` | `0.35` | Raise it if phrases never end; lower it if soft words go missing |
 | `DICTATE_CONTEXT` | `0` | `1` decodes each phrase with the session's last ~200 typed characters as context: better casing at phrase joins, but an early misheard name can spread |
-| `DICTATE_SCREEN` | `0` | `1` reads the active window when you start dictating and gives Whisper its unusual words (names, jargon) as a spelling hint. Works in the terminal and GTK apps; the text is never logged or saved |
+| `DICTATE_SCREEN` | `0` | `1` reads the active window as you start each phrase, so it follows window switches, and gives Whisper its unusual words (names, jargon) as a spelling hint. Works in the terminal and GTK apps; the text is never logged or saved |
 | `DICTATE_VOCAB` | `~/.config/voice-dictation/vocabulary.txt` | Your own terms, one per line, always given to Whisper as a spelling hint |
 | `DICTATE_DEBUG_DIR` | unset | Saves each session's audio and a cut/drop/typed log here, for replaying a misheard dictation |
 
